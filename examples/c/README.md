@@ -3,7 +3,15 @@ Tato sada souborů demonstruje různé způsoby implementace klient-server pomoc
 **Implementace slouží pouze pro demonstraci principů a ve většině případů jim chybí správné a dostatečné ošetření 
 všech možných chyb, které mohou nastat.**
 
-*DemoTcp* a *DemoUdp* jsou zrevidovány pro IPK2024. 
+## Navigace
+- [DemoTcp](./DemoTcp)
+- [DemoUdp](./DemoUdp)
+- [DemoBlock](./DemoBlock)
+- [DemoFork](./DemoFork)
+- [DemoMessenger](./DemoMessenger)
+- [DemoNonblock](./DemoNonblock)
+- [DemoSelect](./DemoSelect)
+- [SimpleIPv6](./SimpleIPv6)
 
 ## DemoTcp
 Demonstrace základních principů klient/server komunikace pomocí protokolů TCP a IPv4. Implementuje obě strany komunikace. 
