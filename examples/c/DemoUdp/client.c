@@ -5,197 +5,239 @@
  *
  */
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <netdb.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <unistd.h>
-#include <limits.h>
-#include <stdbool.h>
-#include <errno.h>
-
-typedef struct
-{
-  const char *server_hostname;
-  const char *port_string;
-} Config;
 
 typedef enum
 {
-  ERROR,
-  SUCCESS,
+    STATUS_OK,
+    STATUS_ERROR,
 } Status;
 
-#define CHECK_ERROR(val) \
-  if (val == ERROR)      \
-  {                      \
-    return EXIT_FAILURE; \
-  }
-
-#define CHECK_PERROR(condition, message, server_info) \
-  if (condition)                                      \
-  {                                                   \
-    perror(message);                                  \
-    freeaddrinfo(server_info);                        \
-    return EXIT_FAILURE;                              \
-  }
-
-#define CHECK_ERROR_MESSAGE(condition, message, server_info) \
-  if (condition)                                             \
-  {                                                          \
-    fprintf(stderr, message);                                \
-    freeaddrinfo(server_info);                               \
-    return EXIT_FAILURE;                                     \
-  }
-
-Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config);
-Status GetAddrForDomain(Config *config, struct addrinfo **server_info);
+typedef struct
+{
+    const char *server_hostname;
+    const char *port_string;
+} Config;
 
 // Message size
 // MAX_MESSAGE_SIZE > 1472 generally undergoes IP fragmentation (the value depends on MTU of the path)
 // MAX_MESSAGE_SIZE > 65,507 is unsendable on IPv4, sets errno to "Message too long" (limit of IPv4 header)
 // MAX_MESSAGE_SIZE > 65,535 is unsendable on IPv6, sets errno to "Message too long" (limit of UDP header)
 #define MAX_MESSAGE_SIZE 1024
-
 #define TERMINATE_CHAR '!'
+
+static Status ParsePort(const char *raw_port)
+{
+    // strtol enables strict validation (numeric input only, full range check).
+    char *end_ptr = NULL;
+    errno = 0;
+    long parsed_port = strtol(raw_port, &end_ptr, 10);
+
+    if (errno != 0 || end_ptr == raw_port || *end_ptr != '\0' || parsed_port < 0 || parsed_port > USHRT_MAX)
+    {
+        fprintf(stderr, "Port number out of range\n");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
+{
+    if (argc != 3)
+    {
+        fprintf(stderr, "usage: %s <hostname> <port>\n", argv[0]);
+        return STATUS_ERROR;
+    }
+
+    if (ParsePort(argv[2]) != STATUS_OK)
+    {
+        return STATUS_ERROR;
+    }
+
+    config->server_hostname = argv[1];
+    config->port_string = argv[2];
+    return STATUS_OK;
+}
+
+static Status GetAddrForDomain(const Config *config, struct addrinfo **server_info)
+{
+    // Resolve hostname to IPv4 UDP endpoint.
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = 0;
+
+    int status = getaddrinfo(config->server_hostname, config->port_string, &hints, server_info);
+    if (status != 0 || *server_info == NULL || (*server_info)->ai_addr == NULL)
+    {
+        fprintf(stderr, "getaddrinfo: failed to resolve hostname!\n");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static int CreateClientSocket(const struct addrinfo *server_info)
+{
+    int client_socket = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
+    if (client_socket < 0)
+    {
+        perror("Socket");
+        return -1;
+    }
+
+    return client_socket;
+}
+
+static Status SetReceiveTimeout(int socket_fd, int seconds)
+{
+    // Avoid waiting forever if server does not respond.
+    struct timeval timeout = {
+        .tv_sec = seconds,
+        .tv_usec = 0,
+    };
+
+    if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+    {
+        perror("Setsockopt");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static Status SendInputToServer(int client_socket, const struct addrinfo *server_info)
+{
+    char message_buffer[MAX_MESSAGE_SIZE] = {0};
+    bool terminate_char_found = false;
+
+    printf("Type your messages, terminate with '%c' or Control+D\n", TERMINATE_CHAR);
+
+    while (!terminate_char_found)
+    {
+        // Read one line at a time; EOF behaves as terminate request.
+        if (fgets(message_buffer, MAX_MESSAGE_SIZE, stdin) == NULL)
+        {
+            message_buffer[0] = TERMINATE_CHAR;
+            message_buffer[1] = '\0';
+        }
+
+        // '!' marks the logical end of client message.
+        char *terminate_character = strchr(message_buffer, TERMINATE_CHAR);
+        if (terminate_character != NULL)
+        {
+            *terminate_character = '\0';
+            terminate_char_found = true;
+        }
+
+        // Send terminating '\0' only in the final datagram.
+        int message_length = terminate_char_found ? (int)strlen(message_buffer) + 1 : (int)strlen(message_buffer);
+        int bytes_sent = sendto(client_socket,
+                                message_buffer,
+                                (size_t)message_length,
+                                0,
+                                server_info->ai_addr,
+                                server_info->ai_addrlen);
+        if (bytes_sent < 0)
+        {
+            perror("Sendto");
+            return STATUS_ERROR;
+        }
+    }
+
+    return STATUS_OK;
+}
+
+static void PrintServerResponse(int client_socket)
+{
+    char message_buffer[MAX_MESSAGE_SIZE] = {0};
+    struct sockaddr_storage server_addr;
+    socklen_t server_len = sizeof(server_addr);
+    bool terminate_char_found = false;
+
+    while (!terminate_char_found)
+    {
+        // Server may respond in multiple UDP datagrams; print until '\0' appears.
+        int received_bytes = recvfrom(client_socket,
+                                      message_buffer,
+                                      MAX_MESSAGE_SIZE,
+                                      0,
+                                      (struct sockaddr *)&server_addr,
+                                      &server_len);
+        if (received_bytes <= 0)
+        {
+            fprintf(stderr, "Server timeout!\n");
+            break;
+        }
+
+        for (int i = 0; i < received_bytes; i++)
+        {
+            printf("%c", message_buffer[i]);
+            if (message_buffer[i] == '\0')
+            {
+                terminate_char_found = true;
+                break;
+            }
+        }
+    }
+}
 
 int main(int argc, const char *argv[])
 {
+    Config config;
+    struct addrinfo *server_info = NULL;
+    int client_socket = -1;
 
-  char message_buffer[MAX_MESSAGE_SIZE] = {0};
-  Config config;
-
-  // Check and parse arguments
-  CHECK_ERROR(GetConfigFromCLArguments(argc, argv, &config));
-
-  // Resolve domain to IP address
-  struct addrinfo *server_info;
-  CHECK_ERROR(GetAddrForDomain(&config, &server_info));
-
-  // Create socket
-  int client_socket = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
-  CHECK_PERROR(client_socket < 0, "Socket", server_info);
-
-  // Optionally set socket options with setsockopt
-
-  // Set receive timeout to 2 seconds
-  struct timeval timeval = {
-      .tv_sec = 2};
-  CHECK_PERROR(setsockopt(client_socket, SOL_SOCKET, SO_RCVTIMEO, &timeval, sizeof(timeval)) < 0, "Setsockopt", server_info);
-
-  // Get messages from stdin and send them to the server
-  printf("Type your messages, terminate with '%c' or Control+D\n", TERMINATE_CHAR);
-
-  bool terminate_char_found = false;
-  while (!terminate_char_found)
-  {
-    // Read bufsize or a single line
-    if (fgets(message_buffer, MAX_MESSAGE_SIZE, stdin) == NULL) // fgets reads at most BUFSIZE - 1
+    if (GetConfigFromCLArguments(argc, argv, &config) != STATUS_OK)
     {
-      message_buffer[0] = TERMINATE_CHAR; // In case of EOF, just insert TERMINATE_CHAR
+        return EXIT_FAILURE;
     }
 
-    // Check terminating character
-    char *terminate_character = strchr(message_buffer, TERMINATE_CHAR);
-    if (terminate_character != NULL)
+    if (GetAddrForDomain(&config, &server_info) != STATUS_OK)
     {
-      *terminate_character = '\0';
-      terminate_char_found = true;
+        return EXIT_FAILURE;
     }
 
-    // Whether to include \0 or not;
-    int message_length = terminate_char_found ? strlen(message_buffer) + 1 : strlen(message_buffer);
-
-    // The message gets send as a whole or not at all
-    int bytes_sent = sendto(client_socket, message_buffer, message_length, 0, server_info->ai_addr, server_info->ai_addrlen);
-    CHECK_PERROR(bytes_sent < 0, "Sendto", server_info);
-  }
-
-  // Receive message back from the server, message is terminated with \0
-  memset(message_buffer, 0, MAX_MESSAGE_SIZE);
-
-  // Free addrInfo - no longer needed
-  freeaddrinfo(server_info);
-
-  // Receive message back from the server
-  struct sockaddr_storage server_addr;
-  socklen_t server_len = sizeof(server_addr);
-
-  terminate_char_found = false;
-  while (!terminate_char_found)
-  {
-    int received_bytes = recvfrom(client_socket, message_buffer, MAX_MESSAGE_SIZE, 0, (struct sockaddr *)&server_addr, &server_len);
-    if (received_bytes <= 0)
+    client_socket = CreateClientSocket(server_info);
+    if (client_socket < 0)
     {
-      fprintf(stderr, "Server timeout!\n");
-      break;
+        freeaddrinfo(server_info);
+        return EXIT_FAILURE;
     }
 
-    // Print message, check if \0 was present in the message
-    for (int i = 0; i < received_bytes; i++)
+    if (SetReceiveTimeout(client_socket, 2) != STATUS_OK)
     {
-      printf("%c", message_buffer[i]);
-      if (message_buffer[i] == '\0')
-      {
-        terminate_char_found = true;
-        break;
-      }
+        freeaddrinfo(server_info);
+        close(client_socket);
+        return EXIT_FAILURE;
     }
-  }
 
-  printf("Terminating ...\n");
+    if (SendInputToServer(client_socket, server_info) != STATUS_OK)
+    {
+        freeaddrinfo(server_info);
+        close(client_socket);
+        return EXIT_FAILURE;
+    }
 
-  // Close the socket
-  close(client_socket);
+    // Address info is no longer needed after sending.
+    freeaddrinfo(server_info);
+    PrintServerResponse(client_socket);
 
-  return EXIT_SUCCESS;
-}
+    printf("Terminating ...\n");
+    close(client_socket);
 
-// Parse CL Arguments
-Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
-{
-  if (argc != 3)
-  {
-    fprintf(stderr, "usage: %s <hostname> <port>\n", argv[0]);
-    return ERROR;
-  }
-
-  // Port
-  char *end_ptr = NULL;
-  errno = 0;
-  long port_for_validation = strtol(argv[2], &end_ptr, 10);
-  if (errno != 0 || end_ptr == argv[2] || *end_ptr != '\0' || port_for_validation < 0 || port_for_validation > USHRT_MAX)
-  {
-    fprintf(stderr, "Port number out of range\n");
-    return ERROR;
-  }
-  config->port_string = argv[2];
-
-  // Hostname
-  config->server_hostname = argv[1];
-  return SUCCESS;
-}
-
-// Get IPv4 address for domain and port in config
-Status GetAddrForDomain(Config *config, struct addrinfo **server_info)
-{
-  struct addrinfo hints;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;      // IPv4
-  hints.ai_socktype = SOCK_DGRAM; // UDP
-  hints.ai_protocol = 0;          // Protocol
-
-  int status = getaddrinfo(config->server_hostname, config->port_string, &hints, server_info);
-
-  if (status != 0 || (*server_info)->ai_addr == NULL)
-  {
-    fprintf(stderr, "getaddrinfo: failed to resolve hostname!\n");
-    return ERROR;
-  }
-
-  return SUCCESS;
+    return EXIT_SUCCESS;
 }
