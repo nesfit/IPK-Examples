@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <errno.h>
 
 typedef struct
 {
@@ -164,8 +165,10 @@ Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
   }
 
   // Port
-  int port_for_validation = atoi(argv[2]);
-  if (port_for_validation < 0 || port_for_validation > USHRT_MAX)
+  char *end_ptr = NULL;
+  errno = 0;
+  long port_for_validation = strtol(argv[2], &end_ptr, 10);
+  if (errno != 0 || end_ptr == argv[2] || *end_ptr != '\0' || port_for_validation < 0 || port_for_validation > USHRT_MAX)
   {
     fprintf(stderr, "Port number out of range\n");
     return ERROR;
@@ -174,6 +177,7 @@ Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
 
   // Hostname
   config->server_hostname = argv[1];
+  return SUCCESS;
 }
 
 // Get IPv4 address for domain and port in config

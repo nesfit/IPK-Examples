@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <limits.h>
 #include <signal.h>
+#include <errno.h>
 
 typedef struct
 {
@@ -55,19 +56,12 @@ void DestroyBuffer(DynamicBuffer *dynBuffer);
 
 DynamicBuffer dynBuffer;
 int comm_socket = -1;
+volatile sig_atomic_t stop_requested = 0;
 
 void sigintHandler(int sig_num)
 {
-    fprintf(stderr, "\nOk, I'm out.\n");
-    if (dynBuffer.buffer != NULL)
-    {
-        DestroyBuffer(&dynBuffer);
-    }
-    if (comm_socket != -1)
-    {
-        close(comm_socket);
-    }
-    exit(EXIT_SUCCESS);
+    (void)sig_num;
+    stop_requested = 1;
 }
 
 // Message size
@@ -79,7 +73,11 @@ void sigintHandler(int sig_num)
 int main(int argc, const char *argv[])
 {
     // Ctrl+C handler
-    signal(SIGINT, sigintHandler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigintHandler;
+    sigemptyset(&sa.sa_mask);
+    CHECK_PERROR(sigaction(SIGINT, &sa, NULL) == -1, "sigaction");
 
     Config config;
 
@@ -112,7 +110,7 @@ int main(int argc, const char *argv[])
 
     struct sockaddr_in client_addr;
     socklen_t client_len = sizeof(client_addr);
-    while (true)
+    while (!stop_requested)
     {
         // Prepare buffer for the whole incoming message
         InitBuffer(&dynBuffer);
@@ -126,12 +124,16 @@ int main(int argc, const char *argv[])
         char receive_buffer[MAX_MESSAGE_SIZE] = {0};
         bool terminate_char_found = false;
 
-        while (!terminate_char_found)
+        while (!terminate_char_found && !stop_requested)
         {
             // Receive bytes into receive buffer - only works with one single client!
             int received_bytes = recvfrom(comm_socket, receive_buffer, MAX_MESSAGE_SIZE, 0, (struct sockaddr *)&client_addr, &client_len);
             if (received_bytes <= 0)
             {
+                if (stop_requested || errno == EINTR)
+                {
+                    break;
+                }
                 fprintf(stderr, "Client timeout!\n");
                 break;
             }
@@ -160,6 +162,12 @@ int main(int argc, const char *argv[])
         }
 
         // Complete message can be printed out (without header)
+        if (stop_requested)
+        {
+            DestroyBuffer(&dynBuffer);
+            break;
+        }
+
         printf("--Message is complete--\n%s", dynBuffer.buffer + message_header_length);
 
         // Unset receive timeout
@@ -186,6 +194,16 @@ int main(int argc, const char *argv[])
         printf("INFO: Client served\n");
     }
 
+    if (dynBuffer.buffer != NULL)
+    {
+        DestroyBuffer(&dynBuffer);
+    }
+    if (comm_socket != -1)
+    {
+        close(comm_socket);
+    }
+    fprintf(stderr, "\nOk, I'm out.\n");
+
     return EXIT_SUCCESS;
 }
 
@@ -199,13 +217,16 @@ Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
     }
 
     // Port
-    int port_for_validation = atoi(argv[1]);
-    if (port_for_validation < 0 || port_for_validation > USHRT_MAX)
+    char *end_ptr = NULL;
+    errno = 0;
+    long port_for_validation = strtol(argv[1], &end_ptr, 10);
+    if (errno != 0 || end_ptr == argv[1] || *end_ptr != '\0' || port_for_validation < 0 || port_for_validation > USHRT_MAX)
     {
         fprintf(stderr, "Port number out of range\n");
         return ERROR;
     }
     config->port_number = port_for_validation;
+    return SUCCESS;
 }
 
 void InitBuffer(DynamicBuffer *dynBuffer)
@@ -227,12 +248,13 @@ Status AddToBuffer(DynamicBuffer *dynBuffer, char *contentToAdd, int length)
 {
     if ((dynBuffer->size + length) > dynBuffer->capacity)
     {
-        dynBuffer->buffer = realloc(dynBuffer->buffer, dynBuffer->capacity + (length * 3));
-        if (dynBuffer->buffer == NULL)
+        char *new_buffer = realloc(dynBuffer->buffer, dynBuffer->capacity + (length * 3));
+        if (new_buffer == NULL)
         {
             fprintf(stderr, "Realloc failed!\n");
             return ERROR;
         }
+        dynBuffer->buffer = new_buffer;
         dynBuffer->capacity = dynBuffer->capacity + (length * 3);
     }
 
