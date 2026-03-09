@@ -33,7 +33,7 @@ typedef struct
 // Sending buffer size
 #define SEND_BUFSIZE 1024
 
-// Receive buffer size (<= 1) - does not really matter with TCP
+// Receive buffer size (>= 1) - does not really matter with TCP
 #define RECEIVE_BUFSIZE 4
 #define RECEIVE_TIMEOUT_SECONDS 2
 
