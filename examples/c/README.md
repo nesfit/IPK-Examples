@@ -69,7 +69,7 @@ Implementuje triviální SMTP klient, který umožňuje posílat e-mail zprávy.
 Tento nástroj demonstruje základy SMTP komunikace.
 
 ```
-./messenger -s kazi.fit.vutbr.cz
+./client -s kazi.fit.vutbr.cz
 ```
 
 ## DemoNonBlock
