@@ -5,250 +5,346 @@
  *
  */
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 #include <unistd.h>
-#include <stdbool.h>
-#include <limits.h>
-#include <signal.h>
-
-typedef struct
-{
-	int port_number;
-} Config;
 
 typedef enum
 {
-	ERROR,
-	SUCCESS,
+    STATUS_OK,
+    STATUS_ERROR,
+    STATUS_STOP,
 } Status;
 
 typedef struct
 {
-	int capacity;
-	int size;
-	char *buffer;
-} DynamicBuffer;
+    int port_number;
+} Config;
 
-#define CHECK_ERROR(val)     \
-	if (val == ERROR)        \
-	{                        \
-		return EXIT_FAILURE; \
-	}
-
-#define CHECK_PERROR(condition, message) \
-	if (condition)                       \
-	{                                    \
-		perror(message);                 \
-		return EXIT_FAILURE;             \
-	}
-
-Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config);
-Status AddToBuffer(DynamicBuffer *dynBuffer, char *contentToAdd, int length);
-void InitBuffer(DynamicBuffer *dynBuffer);
-void DestroyBuffer(DynamicBuffer *dynBuffer);
-
-DynamicBuffer dynBuffer;
-int welcome_socket = -1;
-int comm_socket = -1;
-
-void sigintHandler(int sig_num)
+typedef struct
 {
-	fprintf(stderr, "\nOk, I'm out.\n");
-	if (dynBuffer.buffer != NULL)
-	{
-		DestroyBuffer(&dynBuffer);
-	}
-	if (welcome_socket != -1)
-	{
-		close(welcome_socket);
-	}
-	if (comm_socket != -1)
-	{
-		close(comm_socket);
-	}
-	exit(EXIT_SUCCESS);
-}
+    size_t capacity;
+    size_t size;
+    char *buffer;
+} DynamicBuffer;
 
 // Receive buffer size (>= 1)
 #define RECEIVE_BUFSIZE 8
 
+static volatile sig_atomic_t stop_requested = 0;
+
+// Signal handler sets only a flag; cleanup is done in normal control flow.
+static void SigintHandler(int sig_num)
+{
+    (void)sig_num;
+    stop_requested = 1;
+}
+
+static Status InstallSignalHandler(void)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SigintHandler;
+
+    if (sigemptyset(&action.sa_mask) == -1)
+    {
+        perror("sigemptyset");
+        return STATUS_ERROR;
+    }
+
+    if (sigaction(SIGINT, &action, NULL) == -1)
+    {
+        perror("sigaction");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+// strtol performs strict numeric validation of CLI port argument.
+static Status ParsePort(const char *raw_port, int *port_number)
+{
+    char *end_ptr = NULL;
+    errno = 0;
+    long parsed_port = strtol(raw_port, &end_ptr, 10);
+
+    if (errno != 0 || end_ptr == raw_port || *end_ptr != '\0' || parsed_port < 0 || parsed_port > USHRT_MAX)
+    {
+        fprintf(stderr, "Port number out of range\n");
+        return STATUS_ERROR;
+    }
+
+    *port_number = (int)parsed_port;
+    return STATUS_OK;
+}
+
+static Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
+{
+    if (argc != 2)
+    {
+        fprintf(stderr, "usage: %s <port>\n", argv[0]);
+        return STATUS_ERROR;
+    }
+
+    return ParsePort(argv[1], &config->port_number);
+}
+
+static void InitBuffer(DynamicBuffer *dyn_buffer)
+{
+    dyn_buffer->buffer = NULL;
+    dyn_buffer->capacity = 0;
+    dyn_buffer->size = 0;
+}
+
+static void DestroyBuffer(DynamicBuffer *dyn_buffer)
+{
+    free(dyn_buffer->buffer);
+    dyn_buffer->buffer = NULL;
+    dyn_buffer->capacity = 0;
+    dyn_buffer->size = 0;
+}
+
+static Status AddToBuffer(DynamicBuffer *dyn_buffer, const char *content, size_t length)
+{
+    // Grow by factor-like strategy to reduce realloc calls.
+    if (dyn_buffer->size + length > dyn_buffer->capacity)
+    {
+        size_t new_capacity = dyn_buffer->capacity + (length * 3);
+        char *new_buffer = realloc(dyn_buffer->buffer, new_capacity);
+        if (new_buffer == NULL)
+        {
+            fprintf(stderr, "Realloc failed!\n");
+            return STATUS_ERROR;
+        }
+
+        dyn_buffer->buffer = new_buffer;
+        dyn_buffer->capacity = new_capacity;
+    }
+
+    memcpy(dyn_buffer->buffer + dyn_buffer->size, content, length);
+    dyn_buffer->size += length;
+
+    return STATUS_OK;
+}
+
+static int CreateWelcomeSocket(int port_number)
+{
+    // 1) Create TCP socket (IPv4).
+    int welcome_socket = socket(AF_INET, SOCK_STREAM, 0);
+    if (welcome_socket == -1)
+    {
+        perror("Socket");
+        return -1;
+    }
+
+    // 2) Allow quick restart on the same port during debugging.
+    int optval = 1;
+    if (setsockopt(welcome_socket, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) == -1)
+    {
+        perror("Setsockopt");
+    }
+
+    // 3) Bind socket to all local interfaces on requested port.
+    struct sockaddr_in server_address;
+    memset(&server_address, 0, sizeof(server_address));
+    server_address.sin_family = AF_INET;
+    server_address.sin_addr.s_addr = INADDR_ANY;
+    server_address.sin_port = htons((uint16_t)port_number);
+
+    if (bind(welcome_socket, (struct sockaddr *)&server_address, sizeof(server_address)) == -1)
+    {
+        perror("Bind");
+        close(welcome_socket);
+        return -1;
+    }
+
+    // 4) Switch socket to passive mode for incoming connections.
+    if (listen(welcome_socket, 1) == -1)
+    {
+        perror("Listen");
+        close(welcome_socket);
+        return -1;
+    }
+
+    return welcome_socket;
+}
+
+static Status ReceiveMessage(int comm_socket, DynamicBuffer *message)
+{
+    char receive_buffer[RECEIVE_BUFSIZE] = {0};
+    bool terminate_char_found = false;
+
+    while (!terminate_char_found && !stop_requested)
+    {
+        // TCP is a stream; one recv can return any number of bytes.
+        int received_bytes = recv(comm_socket, receive_buffer, RECEIVE_BUFSIZE, 0);
+        if (received_bytes < 0)
+        {
+            perror("recv");
+            return STATUS_ERROR;
+        }
+
+        // recv == 0 means peer performed an orderly shutdown.
+        if (received_bytes == 0)
+        {
+            fprintf(stderr, "Client closed connection before terminator was received.\n");
+            break;
+        }
+
+        // This demo treats '\0' as end-of-message marker.
+        for (int i = 0; i < received_bytes; i++)
+        {
+            if (receive_buffer[i] == '\0')
+            {
+                received_bytes = i + 1;
+                terminate_char_found = true;
+                break;
+            }
+        }
+
+        printf("Received %d bytes\n", received_bytes);
+        if (AddToBuffer(message, receive_buffer, (size_t)received_bytes) != STATUS_OK)
+        {
+            return STATUS_ERROR;
+        }
+    }
+
+    return stop_requested ? STATUS_STOP : STATUS_OK;
+}
+
+static Status SendMessageBack(int comm_socket, const DynamicBuffer *message)
+{
+    int total_bytes_sent = 0;
+    int total_bytes_to_send = (int)message->size;
+
+    // TCP send can be partial, so keep sending until all bytes are written.
+    while (total_bytes_sent != total_bytes_to_send)
+    {
+        int bytes_sent = send(comm_socket,
+                              message->buffer + total_bytes_sent,
+                              message->size - (size_t)total_bytes_sent,
+                              0);
+        if (bytes_sent < 0)
+        {
+            perror("send");
+            return STATUS_ERROR;
+        }
+
+        if (bytes_sent == 0)
+        {
+            fprintf(stderr, "No data has been sent to the client!\n");
+            return STATUS_ERROR;
+        }
+
+        total_bytes_sent += bytes_sent;
+    }
+
+    return STATUS_OK;
+}
+
 int main(int argc, const char *argv[])
 {
-	// Ctrl+C handler
-	signal(SIGINT, sigintHandler);
+    Config config;
+    DynamicBuffer message;
+    int welcome_socket = -1;
+    int comm_socket = -1;
+    const char *message_header = "--Your message--\n";
+    size_t header_length = strlen(message_header);
 
-	Config config;
+    InitBuffer(&message);
 
-	// Check and parse arguments
-	CHECK_ERROR(GetConfigFromCLArguments(argc, argv, &config));
+    if (InstallSignalHandler() != STATUS_OK)
+    {
+        return EXIT_FAILURE;
+    }
 
-	// Create socket
-	welcome_socket = socket(AF_INET, SOCK_STREAM, 0); // IPv4, TCP, Protocol 0
-	CHECK_PERROR(welcome_socket == -1, "Socket");
+    if (GetConfigFromCLArguments(argc, argv, &config) != STATUS_OK)
+    {
+        return EXIT_FAILURE;
+    }
 
-	// Optionally set socket options
-	// SO_REUSEADDR is great for debugging as the same port can be reused in multiple program executions in quick succession
-	int optval = 1;
-	if (setsockopt(welcome_socket, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) == -1)
-	{
-		perror("Setsockopt");
-	}
+    welcome_socket = CreateWelcomeSocket(config.port_number);
+    if (welcome_socket == -1)
+    {
+        return EXIT_FAILURE;
+    }
 
-	// Prepare server address
-	struct sockaddr_in server_address;
-	memset(&server_address, 0, sizeof(server_address));
-	server_address.sin_family = AF_INET;				 // IPv4
-	server_address.sin_addr.s_addr = INADDR_ANY;		 // Listen on all interfaces, i.e. 0.0.0.0
-	server_address.sin_port = htons(config.port_number); // Port
+    printf("INFO: Server listening on port %d\n", config.port_number);
+    printf("INFO: Receive buffer size: %d\n", RECEIVE_BUFSIZE);
 
-	// Assing server address to the socket
-	CHECK_PERROR(bind(welcome_socket, (struct sockaddr *)&server_address, sizeof(server_address)) == -1, "Bind");
+    while (!stop_requested)
+    {
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
 
-	// Listen for connections (with client queue of size 1)
-	CHECK_PERROR(listen(welcome_socket, 1) == -1, "Listen");
+        // accept creates a dedicated communication socket for one client.
+        comm_socket = accept(welcome_socket, (struct sockaddr *)&client_addr, &client_len);
+        if (comm_socket == -1)
+        {
+            if (stop_requested || errno == EINTR)
+            {
+                break;
+            }
+            perror("Accept");
+            continue;
+        }
 
-	printf("INFO: Server listening on port %d\n", config.port_number);
-	printf("INFO: Receive buffer size: %d\n", RECEIVE_BUFSIZE);
+        DestroyBuffer(&message);
+        InitBuffer(&message);
 
-	struct sockaddr_in client_addr;
-	socklen_t client_len = sizeof(client_addr);
-	while (true)
-	{
-		// Accept connection + serve client
-		comm_socket = accept(welcome_socket, (struct sockaddr *)&client_addr, &client_len);
-		if (comm_socket == -1)
-		{
-			perror("Accept");
-			continue;
-		}
+        if (AddToBuffer(&message, message_header, header_length) != STATUS_OK)
+        {
+            close(comm_socket);
+            break;
+        }
 
-		// Prepare buffer for the whole incoming message
-		InitBuffer(&dynBuffer);
+        printf("INFO: Client connected: %s:%d\n",
+               inet_ntoa(client_addr.sin_addr),
+               ntohs(client_addr.sin_port));
 
-		// Add header to the message for later transmit back to the client
-		char *message_header = "--Your message--\n";
-		int message_header_length = strlen(message_header);
-		CHECK_ERROR(AddToBuffer(&dynBuffer, message_header, message_header_length))
+        Status receive_status = ReceiveMessage(comm_socket, &message);
+        if (receive_status == STATUS_ERROR)
+        {
+            close(comm_socket);
+            break;
+        }
 
-		// Client IP and port can be printed out
-		printf("INFO: Client connected: %s:%d\n", inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
+        // Echo response only when a full message was received.
+        if (receive_status == STATUS_OK)
+        {
+            printf("--Message is complete--\n%s\n", message.buffer + header_length);
+            if (SendMessageBack(comm_socket, &message) != STATUS_OK)
+            {
+                close(comm_socket);
+                break;
+            }
+        }
 
-		// Start receiving message
-		char receive_buffer[RECEIVE_BUFSIZE] = {0};
-		bool terminate_char_found = false;
+        close(comm_socket);
+        comm_socket = -1;
+        printf("INFO: Client disconnected\n");
+    }
 
-		while (!terminate_char_found)
-		{
-			// Receive bytes into receive buffer
-			int received_bytes = recv(comm_socket, receive_buffer, RECEIVE_BUFSIZE, 0);
-			if (received_bytes <= 0)
-			{
-				fprintf(stderr, "No data received from the client!\n");
-				break;
-			}
+    // Cleanup order: client socket -> welcome socket -> dynamic memory.
+    if (comm_socket != -1)
+    {
+        close(comm_socket);
+    }
+    if (welcome_socket != -1)
+    {
+        close(welcome_socket);
+    }
+    DestroyBuffer(&message);
 
-			// Client closed his side of the connection
-			if (received_bytes == 0)
-			{
-				receive_buffer[0] == '\0';
-			}
-
-			// Check if '\0' is present
-			for (int i = 0; i < received_bytes; i++)
-			{
-				if (receive_buffer[i] == '\0')
-				{
-					received_bytes = i + 1; // Everything after '\0' can be ignored
-					terminate_char_found = true;
-					break;
-				}
-			}
-
-			printf("Received %d bytes\n", received_bytes);
-			CHECK_ERROR(AddToBuffer(&dynBuffer, receive_buffer, received_bytes)); // Add received chunk to the rest
-		}
-
-		// Complete message can be printed out (without header)
-		printf("--Message is complete--\n%s", dynBuffer.buffer + message_header_length);
-
-		// Send message back
-		int total_bytes_sent = 0;
-		int total_bytes_to_send = dynBuffer.size;
-		while (total_bytes_sent != total_bytes_to_send)
-		{
-			int bytes_sent = send(comm_socket, dynBuffer.buffer + total_bytes_sent, dynBuffer.size - total_bytes_sent, 0);
-			if (bytes_sent <= 0)
-			{
-				fprintf(stderr, "No data has been sent to the client!\n");
-				break;
-			}
-			total_bytes_sent += bytes_sent;
-		}
-
-		// Cleanup resources associated with the client
-		close(comm_socket);		   // Close the communication socket
-		DestroyBuffer(&dynBuffer); // Free memory
-		printf("INFO: Client disconnected\n");
-	}
-
-	return EXIT_SUCCESS;
-}
-
-// Parse CL Arguments
-Status GetConfigFromCLArguments(int argc, const char *argv[], Config *config)
-{
-	if (argc != 2)
-	{
-		fprintf(stderr, "usage: %s <port>\n", argv[0]);
-		return ERROR;
-	}
-
-	// Port
-	int port_for_validation = atoi(argv[1]);
-	if (port_for_validation < 0 || port_for_validation > USHRT_MAX)
-	{
-		fprintf(stderr, "Port number out of range\n");
-		return ERROR;
-	}
-	config->port_number = port_for_validation;
-}
-
-void InitBuffer(DynamicBuffer *dynBuffer)
-{
-	dynBuffer->buffer = NULL;
-	dynBuffer->capacity = 0;
-	dynBuffer->size = 0;
-}
-
-void DestroyBuffer(DynamicBuffer *dynBuffer)
-{
-	free(dynBuffer->buffer);
-	dynBuffer->buffer = NULL;
-	dynBuffer->capacity = 0;
-	dynBuffer->size = 0;
-}
-
-Status AddToBuffer(DynamicBuffer *dynBuffer, char *contentToAdd, int length)
-{
-	if ((dynBuffer->size + length) > dynBuffer->capacity)
-	{
-		dynBuffer->buffer = realloc(dynBuffer->buffer, dynBuffer->capacity + (length * 3));
-		if (dynBuffer->buffer == NULL)
-		{
-			fprintf(stderr, "Realloc failed!\n");
-			return ERROR;
-		}
-		dynBuffer->capacity = dynBuffer->capacity + (length * 3);
-	}
-
-	memcpy(dynBuffer->buffer + dynBuffer->size, contentToAdd, length);
-	dynBuffer->size = dynBuffer->size + length;
-
-	return SUCCESS;
+    fprintf(stderr, "\nOk, I'm out.\n");
+    return EXIT_SUCCESS;
 }
