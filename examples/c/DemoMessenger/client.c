@@ -185,9 +185,11 @@ static int ReceiveSmtpReply(SmtpConnection *connection)
 {
     char line[INPUT_BUFLEN] = {0};
     int code = 0;
+    bool continuation = false;
 
     do
     {
+        memset(line, 0, sizeof(line));
         if (fgets(line, sizeof(line), connection->in_stream) == NULL)
         {
             return -1;
@@ -200,7 +202,9 @@ static int ReceiveSmtpReply(SmtpConnection *connection)
             char code_text[4] = {line[0], line[1], line[2], '\0'};
             code = atoi(code_text);
         }
-    } while (line[3] == '-');
+
+        continuation = strlen(line) >= 4 && line[3] == '-';
+    } while (continuation);
 
     return code;
 }
