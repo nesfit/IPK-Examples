@@ -94,7 +94,7 @@ static Status GetAddrForDomain(const Config *config, struct addrinfo **server_in
 static int CreateClientSocket(const struct addrinfo *server_info)
 {
     int client_socket = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
-    if (client_socket < 0)
+    if (client_socket == -1)
     {
         perror("Socket");
         return -1;
@@ -111,7 +111,7 @@ static Status SetReceiveTimeout(int socket_fd, int seconds)
         .tv_usec = 0,
     };
 
-    if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+    if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1)
     {
         perror("Setsockopt");
         return STATUS_ERROR;
@@ -152,7 +152,7 @@ static Status SendInputToServer(int client_socket, const struct addrinfo *server
                                 0,
                                 server_info->ai_addr,
                                 server_info->ai_addrlen);
-        if (bytes_sent < 0)
+        if (bytes_sent == -1)
         {
             perror("Sendto");
             return STATUS_ERROR;
@@ -213,7 +213,7 @@ int main(int argc, const char *argv[])
     }
 
     client_socket = CreateClientSocket(server_info);
-    if (client_socket < 0)
+    if (client_socket == -1)
     {
         freeaddrinfo(server_info);
         return EXIT_FAILURE;

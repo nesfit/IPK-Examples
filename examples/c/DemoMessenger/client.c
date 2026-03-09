@@ -98,7 +98,7 @@ static Status ConnectToServer(const char *server_name, SmtpConnection *connectio
     for (const struct addrinfo *it = results; it != NULL; it = it->ai_next)
     {
         socket_fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (socket_fd < 0)
+        if (socket_fd == -1)
         {
             continue;
         }
@@ -114,7 +114,7 @@ static Status ConnectToServer(const char *server_name, SmtpConnection *connectio
 
     freeaddrinfo(results);
 
-    if (socket_fd < 0)
+    if (socket_fd == -1)
     {
         perror("Could not connect to the server");
         return STATUS_ERROR;
@@ -122,7 +122,7 @@ static Status ConnectToServer(const char *server_name, SmtpConnection *connectio
 
     // Use separate stream handles for read and write directions.
     int write_fd = dup(socket_fd);
-    if (write_fd < 0)
+    if (write_fd == -1)
     {
         perror("dup");
         close(socket_fd);

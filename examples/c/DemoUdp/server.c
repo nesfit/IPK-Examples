@@ -235,7 +235,7 @@ static Status SendMessageBack(int socket_fd,
                                 (const struct sockaddr *)client_addr,
                                 client_len);
 
-        if (bytes_sent < 0)
+        if (bytes_sent == -1)
         {
             perror("sendto");
             return STATUS_ERROR;

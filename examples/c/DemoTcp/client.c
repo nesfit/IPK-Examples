@@ -96,7 +96,7 @@ static Status GetAddrForDomain(const Config *config, struct addrinfo **server_in
 static int CreateClientSocket(const struct addrinfo *server_info)
 {
     int client_socket = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
-    if (client_socket < 0)
+    if (client_socket == -1)
     {
         perror("Socket");
         return -1;
@@ -113,7 +113,7 @@ static Status SetReceiveTimeout(int socket_fd, int seconds)
         .tv_usec = 0,
     };
 
-    if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+    if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1)
     {
         perror("Setsockopt");
         return STATUS_ERROR;
@@ -129,7 +129,7 @@ static Status SendBufferFully(int socket_fd, const char *buffer, int length)
     while (total_sent != length)
     {
         int bytes_sent = send(socket_fd, buffer + total_sent, (size_t)(length - total_sent), 0);
-        if (bytes_sent < 0)
+        if (bytes_sent == -1)
         {
             perror("send");
             return STATUS_ERROR;
@@ -193,7 +193,7 @@ static void ReceiveServerResponse(int client_socket)
     {
         // TCP is stream-based; server response may arrive in multiple chunks.
         int received_bytes = recv(client_socket, receive_buffer, RECEIVE_BUFSIZE, 0);
-        if (received_bytes < 0)
+        if (received_bytes == -1)
         {
             perror("recv");
             break;
@@ -235,7 +235,7 @@ int main(int argc, const char *argv[])
     }
 
     client_socket = CreateClientSocket(server_info);
-    if (client_socket < 0)
+    if (client_socket == -1)
     {
         freeaddrinfo(server_info);
         return EXIT_FAILURE;
@@ -249,7 +249,7 @@ int main(int argc, const char *argv[])
     }
 
     // Establish active TCP connection to server endpoint.
-    if (connect(client_socket, server_info->ai_addr, server_info->ai_addrlen) < 0)
+    if (connect(client_socket, server_info->ai_addr, server_info->ai_addrlen) == -1)
     {
         perror("Connect");
         close(client_socket);

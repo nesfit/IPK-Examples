@@ -188,7 +188,7 @@ static Status ReceiveMessage(int comm_socket, DynamicBuffer *message)
     {
         // TCP is a stream; one recv can return any number of bytes.
         int received_bytes = recv(comm_socket, receive_buffer, RECEIVE_BUFSIZE, 0);
-        if (received_bytes < 0)
+        if (received_bytes == -1)
         {
             perror("recv");
             return STATUS_ERROR;
@@ -234,7 +234,7 @@ static Status SendMessageBack(int comm_socket, const DynamicBuffer *message)
                               message->buffer + total_bytes_sent,
                               message->size - (size_t)total_bytes_sent,
                               0);
-        if (bytes_sent < 0)
+        if (bytes_sent == -1)
         {
             perror("send");
             return STATUS_ERROR;

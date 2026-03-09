@@ -25,16 +25,26 @@
 #define CLOSE_TOKEN "bye."
 #define CLOSE_TOKEN_LEN (sizeof(CLOSE_TOKEN) - 1U)
 
+typedef enum
+{
+    STATUS_OK,
+    STATUS_ERROR,
+} Status;
+
+typedef enum
+{
+    RECV_DATA,
+    RECV_PEER_CLOSED,
+    RECV_ERROR,
+} RecvStatus;
+
 static volatile sig_atomic_t keep_running = 1;
 
-// Reap terminated child processes to avoid zombies.
 static void SigchldHandler(int signal_number)
 {
     (void)signal_number;
-
     while (waitpid(-1, NULL, WNOHANG) > 0)
     {
-        // Intentionally empty: loop reaps all finished children.
     }
 }
 
@@ -44,7 +54,7 @@ static void SigintHandler(int signal_number)
     keep_running = 0;
 }
 
-static int InstallSignalHandlers(void)
+static Status InstallSignalHandlers(void)
 {
     struct sigaction child_action;
     memset(&child_action, 0, sizeof(child_action));
@@ -54,13 +64,13 @@ static int InstallSignalHandlers(void)
     if (sigemptyset(&child_action.sa_mask) == -1)
     {
         perror("sigemptyset");
-        return -1;
+        return STATUS_ERROR;
     }
 
     if (sigaction(SIGCHLD, &child_action, NULL) == -1)
     {
         perror("sigaction(SIGCHLD)");
-        return -1;
+        return STATUS_ERROR;
     }
 
     struct sigaction int_action;
@@ -70,60 +80,136 @@ static int InstallSignalHandlers(void)
     if (sigemptyset(&int_action.sa_mask) == -1)
     {
         perror("sigemptyset");
-        return -1;
+        return STATUS_ERROR;
     }
 
     if (sigaction(SIGINT, &int_action, NULL) == -1)
     {
         perror("sigaction(SIGINT)");
-        return -1;
+        return STATUS_ERROR;
     }
 
-    return 0;
+    return STATUS_OK;
 }
 
-static int CreateWelcomeSocket(void)
+static Status CreateTcpIpv6Socket(int *socket_fd)
 {
-    // IPv6 TCP welcome socket.
-    int welcome_socket = socket(PF_INET6, SOCK_STREAM, 0);
-    if (welcome_socket < 0)
+    int created_socket = socket(PF_INET6, SOCK_STREAM, 0);
+    if (created_socket == -1)
     {
         perror("socket() failed");
-        return -1;
+        return STATUS_ERROR;
     }
 
+    *socket_fd = created_socket;
+    return STATUS_OK;
+}
+
+static Status EnableReuseAddr(int socket_fd)
+{
     int optval = 1;
-    if (setsockopt(welcome_socket, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) < 0)
+    if (setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) == -1)
     {
         perror("setsockopt() failed");
+        return STATUS_ERROR;
     }
 
+    return STATUS_OK;
+}
+
+static Status BindIpv6Any(int socket_fd, int port)
+{
     struct sockaddr_in6 server_address;
     memset(&server_address, 0, sizeof(server_address));
     server_address.sin6_family = AF_INET6;
     server_address.sin6_addr = in6addr_any;
-    server_address.sin6_port = htons(SERVER_PORT);
+    server_address.sin6_port = htons((uint16_t)port);
 
-    if (bind(welcome_socket, (struct sockaddr *)&server_address, sizeof(server_address)) < 0)
+    if (bind(socket_fd, (struct sockaddr *)&server_address, sizeof(server_address)) == -1)
     {
         perror("bind() failed");
-        close(welcome_socket);
-        return -1;
+        return STATUS_ERROR;
     }
 
-    if (listen(welcome_socket, LISTEN_BACKLOG) < 0)
+    return STATUS_OK;
+}
+
+static Status ListenForClients(int socket_fd)
+{
+    if (listen(socket_fd, LISTEN_BACKLOG) == -1)
     {
         perror("listen() failed");
-        close(welcome_socket);
-        return -1;
+        return STATUS_ERROR;
     }
 
-    return welcome_socket;
+    return STATUS_OK;
+}
+
+static Status AcceptClient(int welcome_socket,
+                           int *comm_socket,
+                           struct sockaddr_in6 *client_address,
+                           socklen_t *client_length)
+{
+    int accepted_socket = accept(welcome_socket, (struct sockaddr *)client_address, client_length);
+    if (accepted_socket == -1)
+    {
+        if (errno == EINTR)
+        {
+            return STATUS_ERROR;
+        }
+        perror("accept() failed");
+        return STATUS_ERROR;
+    }
+
+    *comm_socket = accepted_socket;
+    return STATUS_OK;
+}
+
+static Status ForkProcess(pid_t *child_pid)
+{
+    pid_t fork_result = fork();
+    if (fork_result == -1)
+    {
+        perror("fork() failed");
+        return STATUS_ERROR;
+    }
+
+    *child_pid = fork_result;
+    return STATUS_OK;
+}
+
+static Status SendWelcomeMessage(int comm_socket)
+{
+    ssize_t sent_bytes = send(comm_socket, WELCOME_MSG, strlen(WELCOME_MSG), 0);
+    if (sent_bytes == -1)
+    {
+        perror("send");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static RecvStatus ReceiveChunk(int comm_socket, char *buffer, size_t buffer_size, int *received_bytes)
+{
+    int recv_result = recv(comm_socket, buffer, buffer_size, 0);
+    if (recv_result > 0)
+    {
+        *received_bytes = recv_result;
+        return RECV_DATA;
+    }
+
+    if (recv_result == 0)
+    {
+        return RECV_PEER_CLOSED;
+    }
+
+    perror("recv");
+    return RECV_ERROR;
 }
 
 static bool ShouldCloseConnection(const char *buffer, int received_bytes)
 {
-    // Keep original demo semantics: close when first four chars are "bye.".
     if ((size_t)received_bytes < CLOSE_TOKEN_LEN)
     {
         return false;
@@ -132,7 +218,7 @@ static bool ShouldCloseConnection(const char *buffer, int received_bytes)
     return strncmp(buffer, CLOSE_TOKEN, CLOSE_TOKEN_LEN) == 0;
 }
 
-static void HandleClientSession(int comm_socket, const struct sockaddr_in6 *client_address)
+static Status HandleClientSession(int comm_socket, const struct sockaddr_in6 *client_address)
 {
     char client_ip[INET6_ADDRSTRLEN] = {0};
     char buffer[BUFSIZE + 1] = {0};
@@ -145,13 +231,23 @@ static void HandleClientSession(int comm_socket, const struct sockaddr_in6 *clie
         printf("%d:Client port is %d\n", child_pid, ntohs(client_address->sin6_port));
     }
 
-    (void)send(comm_socket, WELCOME_MSG, strlen(WELCOME_MSG), 0);
+    if (SendWelcomeMessage(comm_socket) != STATUS_OK)
+    {
+        close(comm_socket);
+        return STATUS_ERROR;
+    }
 
     for (;;)
     {
-        // TCP is stream-oriented; each recv may return only part of a logical message.
-        int received_bytes = recv(comm_socket, buffer, BUFSIZE, 0);
-        if (received_bytes <= 0)
+        int received_bytes = 0;
+        RecvStatus recv_status = ReceiveChunk(comm_socket, buffer, BUFSIZE, &received_bytes);
+        if (recv_status == RECV_ERROR)
+        {
+            close(comm_socket);
+            return STATUS_ERROR;
+        }
+
+        if (recv_status == RECV_PEER_CLOSED)
         {
             break;
         }
@@ -167,18 +263,27 @@ static void HandleClientSession(int comm_socket, const struct sockaddr_in6 *clie
 
     printf("Connection to %s closed\n", client_ip[0] != '\0' ? client_ip : "<unknown>");
     close(comm_socket);
+    return STATUS_OK;
 }
 
 int main(void)
 {
-    if (InstallSignalHandlers() < 0)
+    if (InstallSignalHandlers() != STATUS_OK)
     {
         return EXIT_FAILURE;
     }
 
-    int welcome_socket = CreateWelcomeSocket();
-    if (welcome_socket < 0)
+    int welcome_socket = -1;
+    if (CreateTcpIpv6Socket(&welcome_socket) != STATUS_OK)
     {
+        return EXIT_FAILURE;
+    }
+
+    if (EnableReuseAddr(welcome_socket) != STATUS_OK ||
+        BindIpv6Any(welcome_socket, SERVER_PORT) != STATUS_OK ||
+        ListenForClients(welcome_socket) != STATUS_OK)
+    {
+        close(welcome_socket);
         return EXIT_FAILURE;
     }
 
@@ -188,37 +293,27 @@ int main(void)
     {
         struct sockaddr_in6 client_address;
         socklen_t client_length = sizeof(client_address);
+        int comm_socket = -1;
 
-        // Parent accepts clients and forks dedicated child handlers.
-        int comm_socket = accept(welcome_socket, (struct sockaddr *)&client_address, &client_length);
-        if (comm_socket < 0)
+        if (AcceptClient(welcome_socket, &comm_socket, &client_address, &client_length) != STATUS_OK)
         {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-
-            perror("accept() failed");
             continue;
         }
 
-        pid_t child_pid = fork();
-        if (child_pid < 0)
+        pid_t child_pid = -1;
+        if (ForkProcess(&child_pid) != STATUS_OK)
         {
-            perror("fork() failed");
             close(comm_socket);
             continue;
         }
 
         if (child_pid == 0)
         {
-            // Child does not accept new clients.
             close(welcome_socket);
-            HandleClientSession(comm_socket, &client_address);
+            (void)HandleClientSession(comm_socket, &client_address);
             return EXIT_SUCCESS;
         }
 
-        // Parent does not communicate on client socket.
         close(comm_socket);
     }
 
