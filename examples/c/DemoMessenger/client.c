@@ -1,199 +1,371 @@
-//
-//  main.c
-//  messenger
-//
-//  Created by Ondrej Rysavy on 2/17/12.
-//  Copyright 2012 Brno University Of Technology. All rights reserved.
-//
-//  Very plain SMTP client for demonstration purposes only. 
-//
-//
-//
+/*
+ * IPK
+ *
+ * Demonstration of a very plain SMTP client.
+ *
+ */
+
+#include <arpa/inet.h>
 #include <ctype.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdarg.h>
-#include <unistd.h>
 #include <string.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <netdb.h>
-#define SMTP_PORT 25
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define SMTP_PORT "25"
 #define EHLO "EHLO %s"
 #define MAIL_FROM "MAIL FROM: <%s>"
 #define RCPT_TO "RCPT TO: <%s>"
 #define DATA "DATA"
 #define QUIT "QUIT"
-#define BUFLEN 512
-#define DIE(CODE,MSG) if(CODE < 0){perror(MSG);return EXIT_FAILURE;}    
-#define EREPLY(CODE,EXPECTED) if (CODE/100 != EXPECTED){return EXIT_FAILURE;} 
-#define READLINE(LABEL,BUFFER,MAXSIZE) printf(LABEL); fgets(BUFFER,MAXSIZE, stdin); BUFFER[strlen(BUFFER)-1]='\0';
+#define INPUT_BUFLEN 1024
 
-FILE *client_socket_stream_in;
-FILE *client_socket_stream_out;
-
-/* 
- * Reads SMTP reply and returns its code.
- *
- * The format for multiline replies requires that every line, except the
- * last, begin with the reply code, followed immediately by a hyphen,
- * "-" (also known as minus), followed by text.  The last line will
- * begin with the reply code, followed immediately by <SP>, optionally
- * some text, and <CRLF>. */
-int recv_smtp_reply()
+typedef enum
 {
-    char line[1024];
-    char strcode[4];
-    int code = 0;
-    memset(strcode, 0, 4);
-    do {
-        memset(line, 0, 1024);
-        fgets(line, 1024,client_socket_stream_in);
-        printf("S:%s", line);
-        if (code==0)
+    STATUS_OK,
+    STATUS_ERROR,
+} Status;
+
+typedef struct
+{
+    int socket_fd;
+    FILE *in_stream;
+    FILE *out_stream;
+} SmtpConnection;
+
+static void PrintUsage(const char *program_name)
+{
+    fprintf(stderr, "Usage: %s -s SMTP_SERVER\n", program_name);
+}
+
+static Status ParseArguments(int argc, char *argv[], const char **server_name)
+{
+    if (argc <= 1)
+    {
+        PrintUsage(argv[0]);
+        return STATUS_ERROR;
+    }
+
+    int option = 0;
+    while ((option = getopt(argc, argv, "s:")) != -1)
+    {
+        if (option == 's')
         {
-            memcpy(strcode, line, 3);
-            code = atoi(strcode); 
+            *server_name = optarg;
+            continue;
         }
-    } while (line[3] == '-');   
-    return (code);
+
+        PrintUsage(argv[0]);
+        return STATUS_ERROR;
+    }
+
+    if (*server_name == NULL)
+    {
+        PrintUsage(argv[0]);
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static Status ConnectToServer(const char *server_name, SmtpConnection *connection)
+{
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *results = NULL;
+    int gai_status = getaddrinfo(server_name, SMTP_PORT, &hints, &results);
+    if (gai_status != 0)
+    {
+        fprintf(stderr, "DNS error: %s\n", gai_strerror(gai_status));
+        return STATUS_ERROR;
+    }
+
+    int socket_fd = -1;
+    for (const struct addrinfo *it = results; it != NULL; it = it->ai_next)
+    {
+        socket_fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (socket_fd < 0)
+        {
+            continue;
+        }
+
+        if (connect(socket_fd, it->ai_addr, it->ai_addrlen) == 0)
+        {
+            break;
+        }
+
+        close(socket_fd);
+        socket_fd = -1;
+    }
+
+    freeaddrinfo(results);
+
+    if (socket_fd < 0)
+    {
+        perror("Could not connect to the server");
+        return STATUS_ERROR;
+    }
+
+    // Use separate stream handles for read and write directions.
+    int write_fd = dup(socket_fd);
+    if (write_fd < 0)
+    {
+        perror("dup");
+        close(socket_fd);
+        return STATUS_ERROR;
+    }
+
+    FILE *in_stream = fdopen(socket_fd, "r");
+    FILE *out_stream = fdopen(write_fd, "w");
+    if (in_stream == NULL || out_stream == NULL)
+    {
+        perror("fdopen");
+        if (in_stream != NULL)
+        {
+            fclose(in_stream);
+        }
+        else
+        {
+            close(socket_fd);
+        }
+
+        if (out_stream != NULL)
+        {
+            fclose(out_stream);
+        }
+        else
+        {
+            close(write_fd);
+        }
+
+        return STATUS_ERROR;
+    }
+
+    connection->socket_fd = socket_fd;
+    connection->in_stream = in_stream;
+    connection->out_stream = out_stream;
+    return STATUS_OK;
+}
+
+static void CloseConnection(SmtpConnection *connection)
+{
+    if (connection->in_stream != NULL)
+    {
+        fclose(connection->in_stream);
+        connection->in_stream = NULL;
+    }
+
+    if (connection->out_stream != NULL)
+    {
+        fclose(connection->out_stream);
+        connection->out_stream = NULL;
+    }
+
+    if (connection->socket_fd >= 0)
+    {
+        connection->socket_fd = -1;
+    }
 }
 
 /*
- * Sends a single SMTP command. A command can have parameters.
- * 'cmd' is formatting string using the style of printf-family of functions.
- * It returns a status code replied by the server.
- *
- * Parameters:
- *   cmd - command with formatting options for parameters.
+ * Reads SMTP reply and returns its numeric code.
+ * Multiline replies start with "NNN-" and finish with "NNN " line.
  */
-int send_smtp_command(char *cmd, ...)
+static int ReceiveSmtpReply(SmtpConnection *connection)
 {
-    va_list args;
-    va_start(args, cmd);
-    /* send the command */
-    printf("C:"); vprintf(cmd, args); printf("\r\n");
-    va_start(args, cmd);
-    vfprintf(client_socket_stream_out, cmd, args);
-    va_end(args);
-    fprintf(client_socket_stream_out, "\r\n");
-    fflush(client_socket_stream_out);   // necessary otherwise the data is not sent!
-    return recv_smtp_reply();
+    char line[INPUT_BUFLEN] = {0};
+    int code = 0;
+
+    do
+    {
+        if (fgets(line, sizeof(line), connection->in_stream) == NULL)
+        {
+            return -1;
+        }
+
+        printf("S:%s", line);
+
+        if (code == 0 && isdigit((unsigned char)line[0]) && isdigit((unsigned char)line[1]) && isdigit((unsigned char)line[2]))
+        {
+            char code_text[4] = {line[0], line[1], line[2], '\0'};
+            code = atoi(code_text);
+        }
+    } while (line[3] == '-');
+
+    return code;
 }
 
-/* 
- * All functionality is implemented in this main procedure. It 
- * parses input arguments, creates socket and connects to server, 
- * ask user for information, and exchanges data with SMTP server. 
- */ 
-int main (int argc, const char * argv[])
+/*
+ * Sends one SMTP command (with optional formatting parameters) and
+ * returns status code from server reply.
+ */
+static int SendSmtpCommand(SmtpConnection *connection, const char *command_format, ...)
 {
-    int client_socket;
-    int error_code = 0;
-    char buffer[128];
-    char message[1024];
-    
-    if (argc <= 1)
+    va_list args;
+
+    printf("C:");
+    va_start(args, command_format);
+    vprintf(command_format, args);
+    va_end(args);
+    printf("\r\n");
+
+    va_start(args, command_format);
+    vfprintf(connection->out_stream, command_format, args);
+    va_end(args);
+    fprintf(connection->out_stream, "\r\n");
+    fflush(connection->out_stream);
+
+    return ReceiveSmtpReply(connection);
+}
+
+static bool IsReplyExpected(int smtp_code, int expected_class)
+{
+    if (smtp_code < 0)
     {
-        perror("Usage: messenger -s SMTP_SERVER\n");
+        return false;
+    }
+
+    return (smtp_code / 100) == expected_class;
+}
+
+static Status ReadUserLine(const char *label, char *buffer, size_t max_size)
+{
+    printf("%s", label);
+    if (fgets(buffer, max_size, stdin) == NULL)
+    {
+        return STATUS_ERROR;
+    }
+
+    size_t length = strlen(buffer);
+    if (length > 0 && buffer[length - 1] == '\n')
+    {
+        buffer[length - 1] = '\0';
+    }
+
+    return STATUS_OK;
+}
+
+static Status RunSmtpSession(SmtpConnection *connection)
+{
+    char from[128] = {0};
+    char recipient[128] = {0};
+    char subject[128] = {0};
+    char message[1024] = {0};
+    char hostname[1024] = {0};
+
+    int smtp_reply_code = ReceiveSmtpReply(connection);
+    if (!IsReplyExpected(smtp_reply_code, 2))
+    {
+        return STATUS_ERROR;
+    }
+
+    if (gethostname(hostname, sizeof(hostname) - 1) != 0)
+    {
+        strcpy(hostname, "localhost");
+    }
+
+    smtp_reply_code = SendSmtpCommand(connection, EHLO, hostname);
+    if (!IsReplyExpected(smtp_reply_code, 2))
+    {
+        return STATUS_ERROR;
+    }
+
+    if (ReadUserLine("Mail from:", from, sizeof(from)) != STATUS_OK)
+    {
+        return STATUS_ERROR;
+    }
+
+    smtp_reply_code = SendSmtpCommand(connection, MAIL_FROM, from);
+    if (!IsReplyExpected(smtp_reply_code, 2))
+    {
+        return STATUS_ERROR;
+    }
+
+    if (ReadUserLine("Recipient to:", recipient, sizeof(recipient)) != STATUS_OK)
+    {
+        return STATUS_ERROR;
+    }
+
+    smtp_reply_code = SendSmtpCommand(connection, RCPT_TO, recipient);
+    if (!IsReplyExpected(smtp_reply_code, 2))
+    {
+        return STATUS_ERROR;
+    }
+
+    if (ReadUserLine("Subject:", subject, sizeof(subject)) != STATUS_OK)
+    {
+        return STATUS_ERROR;
+    }
+
+    if (ReadUserLine("Message:", message, sizeof(message)) != STATUS_OK)
+    {
+        return STATUS_ERROR;
+    }
+
+    smtp_reply_code = SendSmtpCommand(connection, DATA);
+    if (!IsReplyExpected(smtp_reply_code, 3))
+    {
+        return STATUS_ERROR;
+    }
+
+    // Demo message body: Subject + blank line + one content line.
+    fprintf(connection->out_stream, "Subject: %s\r\n", subject);
+    fprintf(connection->out_stream, "\r\n");
+    fflush(connection->out_stream);
+
+    fprintf(connection->out_stream, "%s\r\n", message);
+    // SMTP DATA ends with line containing only a dot.
+    fprintf(connection->out_stream, ".\r\n");
+    fflush(connection->out_stream);
+    printf("C:Sending data...\n");
+
+    smtp_reply_code = ReceiveSmtpReply(connection);
+    if (!IsReplyExpected(smtp_reply_code, 2))
+    {
+        return STATUS_ERROR;
+    }
+
+    smtp_reply_code = SendSmtpCommand(connection, QUIT);
+    if (!IsReplyExpected(smtp_reply_code, 2))
+    {
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+int main(int argc, char *argv[])
+{
+    const char *server_name = NULL;
+    SmtpConnection connection = {
+        .socket_fd = -1,
+        .in_stream = NULL,
+        .out_stream = NULL,
+    };
+
+    if (ParseArguments(argc, argv, &server_name) != STATUS_OK)
+    {
         return EXIT_FAILURE;
     }
-    
-    char *server_name = NULL;
-    int c;
-    while((c = getopt(argc, (char * const *)argv, "s:")) != -1)
-        switch (c)
-        {
-            case 's':
-                server_name = strdup(optarg);
-                break;
-            default:
-                perror("Invalid argument.\n");
-                perror("Usage: messenger -s SMTP_SERVER\n");
-                return EXIT_FAILURE;
-        }
 
-    // This block parses server name and using DNS 
-    // functions retrieves corresponding IP address.
-    struct hostent *he = gethostbyname(server_name);
-    if (he == NULL)
+    if (ConnectToServer(server_name, &connection) != STATUS_OK)
     {
-        switch(h_errno)
-        {
-            case HOST_NOT_FOUND:
-                perror("Server not found.");
-                return EXIT_FAILURE;
-            case NO_ADDRESS:
-                perror("Server's address not found.");
-                return EXIT_FAILURE;
-            case NO_RECOVERY:
-            case TRY_AGAIN:
-                perror("DNS error.");
-                return EXIT_FAILURE;
-        }
+        return EXIT_FAILURE;
     }
 
-    // Thi sblock creates a new socket descriptor and connects to SMTP server.
-    // In case of any error the program is terminated.
-    client_socket = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
-    DIE(client_socket,"Could not create a socket.");
+    Status session_status = RunSmtpSession(&connection);
+    shutdown(connection.socket_fd, SHUT_RDWR);
+    CloseConnection(&connection);
 
-    struct sockaddr_in server_address;
-    memset(&server_address, 0, sizeof(server_address));
-    server_address.sin_family = AF_INET;
-    server_address.sin_port = htons(SMTP_PORT);
-    memcpy(&server_address.sin_addr, he->h_addr_list[0], he->h_length);
-    error_code = connect(client_socket, (const struct sockaddr*)&server_address, sizeof(server_address));
-    DIE(error_code,"Could not connect to the server.");
-
-    // Following block creates two streams associated 
-    // with the client_socket descriptor.
-    // By this we can use usual stream oriented functions.
-    client_socket_stream_in = fdopen(client_socket, "r");
-    client_socket_stream_out = fdopen(client_socket, "w");
-    
-    int smtp_reply_code;
-    // We implement a simple SMTP session:
-    // An SMTP session is initiated when a client opens a connection to a
-    // server and the server responds with an opening message.
-    smtp_reply_code = recv_smtp_reply();
-    // Once the server has sent the welcoming message and the client has
-    // received it, the client normally sends the EHLO command to the
-    // server, indicating the client's identity.
-    char hostname[1024];
-    memset(hostname,0, 1024);
-    gethostname(hostname, 1023);
-    smtp_reply_code = send_smtp_command(EHLO, hostname);
-    EREPLY(smtp_reply_code,2);
-    // There are three steps to SMTP mail transactions.  The transaction
-    // starts with a MAIL command which gives the sender identification.
-    READLINE("Mail from:", buffer, 128); 
-    smtp_reply_code = send_smtp_command(MAIL_FROM, buffer);
-    EREPLY(smtp_reply_code,2);
-    // This command is used to identify an individual recipient of the mail
-    // data. 
-    READLINE("Receipt to:", buffer,128)
-    smtp_reply_code = send_smtp_command(RCPT_TO, buffer);
-    EREPLY(smtp_reply_code,2);
-    // Data should follow RFC822 specification. We only consider 
-    // Subject line and Content, in this demo.
-    READLINE("Subject:", buffer,128);
-    READLINE("Message:", message,1024);
-    // The receiver normally sends a 354 response to DATA, and then treats
-    // the lines following the command as mail data from the sender.
-    smtp_reply_code = send_smtp_command(DATA);
-    EREPLY(smtp_reply_code,3);
-    fprintf(client_socket_stream_out,"Subject: %s\r\n", buffer);
-    fprintf(client_socket_stream_out,"\r\n");
-    fflush(client_socket_stream_out); // only for demonstration of TCP data comm.
-    fprintf(client_socket_stream_out,"%s\r\n",message);
-    // The mail data is terminated by a line containing only a period.
-    fprintf(client_socket_stream_out,".\r\n");
-    fflush(client_socket_stream_out); // This is really necessary!
-    printf("C:Sending data...\n");
-    smtp_reply_code = recv_smtp_reply();
-    // QUIT
-    smtp_reply_code = send_smtp_command(QUIT);
-    shutdown(client_socket, SHUT_RDWR);
-    return EXIT_SUCCESS;
+    return session_status == STATUS_OK ? EXIT_SUCCESS : EXIT_FAILURE;
 }
