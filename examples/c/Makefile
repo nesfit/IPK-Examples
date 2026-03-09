@@ -2,7 +2,7 @@ all:
 	(cd DemoBlock && make)
 	(cd DemoFork && make)
 	(cd DemoMessenger && make)
-	(cd DemoNonBlock && make)
+	(cd DemoNonblock && make)
 	(cd DemoSelect && make)
 	(cd DemoTcp && make)
 	(cd DemoUdp && make)
