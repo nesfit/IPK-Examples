@@ -1,4 +1,4 @@
 build:	
-	gcc client.c -o messenger
+	gcc client.c -o client
 clean:
-	rm messenger
+	rm client

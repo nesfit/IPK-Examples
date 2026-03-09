@@ -1,106 +1,257 @@
 /*
  * IPK
  *
- * Demonstration of a basic TCP server.
- *
- * Ondrej Rysavy (rysavy@fit.vutbr.cz)
+ * Demonstration of a basic IPv6 TCP server.
  *
  */
 
-
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <netinet/in.h>
 #include <unistd.h>
-#include <arpa/inet.h>
 
-#define WELCOME_MSG "Hi, type anything. To end type 'bye.' at a separate line.\n"
+#define WELCOME_MSG "Hi, type anything. Connection closes when message starts with 'bye.'.\n"
 #define BUFSIZE 1024
+#define LISTEN_BACKLOG 1
+#define CLOSE_TOKEN "bye."
+#define CLOSE_TOKEN_LEN (sizeof(CLOSE_TOKEN) - 1U)
 
-int main (int argc, const char * argv[]) {
-	int rc;
-	int welcome_socket;
-	struct sockaddr_in6 sa;
-	struct sockaddr_in6 sa_client;
-	char str[INET6_ADDRSTRLEN];
-    char buff[BUFSIZE];
-    int port_number;
-    
-    if (argc != 2) {
-       fprintf(stderr,"usage: %s <port>\n", argv[0]);
-       exit(EXIT_FAILURE);
+typedef enum
+{
+    STATUS_OK,
+    STATUS_ERROR,
+} Status;
+
+typedef enum
+{
+    RECV_DATA,
+    RECV_PEER_CLOSED,
+    RECV_ERROR,
+} RecvStatus;
+
+static Status ParsePort(const char *raw_port, int *port_number)
+{
+    char *end_ptr = NULL;
+    errno = 0;
+    long parsed_port = strtol(raw_port, &end_ptr, 10);
+
+    if (errno != 0 || end_ptr == raw_port || *end_ptr != '\0' || parsed_port < 0 || parsed_port > USHRT_MAX)
+    {
+        fprintf(stderr, "Port number out of range\n");
+        return STATUS_ERROR;
     }
-    port_number = atoi(argv[1]);
-    
-    
-	socklen_t sa_client_len=sizeof(sa_client);
-	if ((welcome_socket = socket(PF_INET6, SOCK_STREAM, 0)) < 0)
-	{
-		perror("ERROR: socket");
-		exit(EXIT_FAILURE);
-	}
-	
-	memset(&sa,0,sizeof(sa));
-	sa.sin6_family = AF_INET6;
-	sa.sin6_addr = in6addr_any;
-	sa.sin6_port = htons(port_number);
-        
-    
-    
-	if ((rc = bind(welcome_socket, (struct sockaddr*)&sa, sizeof(sa))) < 0)
-	{
-		perror("ERROR: bind");
-		exit(EXIT_FAILURE);		
-	}
-	if ((rc = listen(welcome_socket, 1)) < 0)
-	{
-		perror("ERROR: listen");
-		exit(EXIT_FAILURE);				
-	}
-	while(1)
-	{
-		int comm_socket = accept(welcome_socket, (struct sockaddr*)&sa_client, &sa_client_len);		
-		if (comm_socket > 0)
-		{
-			if(inet_ntop(AF_INET6, &sa_client.sin6_addr, str, sizeof(str))) {
-				printf("INFO: New connection:");
-				printf("INFO: Client address is %s\n", str);
-				printf("INFO: Client port is %d\n", ntohs(sa_client.sin6_port));
-			}
-			
-			send(comm_socket, WELCOME_MSG, strlen(WELCOME_MSG), 0);
-						
-			int res = 0;
-			for (;;)		
-			{	
-				res = recv(comm_socket, buff, 1024,0);
-				if (res > 0)
-				{
-					buff[res] = '\0';
-					printf("%s",buff);
-					buff[4] = '\0';
-					if (strcmp(buff, "bye.") == 0)
-                    {		                        					
-                        printf("INFO: Closing connection to %s.\n",str);
-		                close(comm_socket);			
-						break;
-                    }
-				}
-				else if (res == 0)
-                {
-                    printf("INFO: %s closed connection.\n",str);
-		            close(comm_socket);
-                    break;
-                }
-			}
-		}
-		else
-		{
-			perror("ERROR: accept");
-		}
 
-	}	
+    *port_number = (int)parsed_port;
+    return STATUS_OK;
+}
+
+static Status GetConfigFromArguments(int argc, const char *argv[], int *port_number)
+{
+    if (argc != 2)
+    {
+        fprintf(stderr, "usage: %s <port>\n", argv[0]);
+        return STATUS_ERROR;
+    }
+
+    return ParsePort(argv[1], port_number);
+}
+
+// Wrapper hides raw socket return convention (-1 on error).
+static Status CreateTcpIpv6Socket(int *socket_fd)
+{
+    int created_socket = socket(PF_INET6, SOCK_STREAM, 0);
+    if (created_socket == -1)
+    {
+        perror("ERROR: socket");
+        return STATUS_ERROR;
+    }
+
+    *socket_fd = created_socket;
+    return STATUS_OK;
+}
+
+static Status BindIpv6Any(int socket_fd, int port_number)
+{
+    struct sockaddr_in6 server_address;
+    memset(&server_address, 0, sizeof(server_address));
+    server_address.sin6_family = AF_INET6;
+    server_address.sin6_addr = in6addr_any;
+    server_address.sin6_port = htons((uint16_t)port_number);
+
+    if (bind(socket_fd, (struct sockaddr *)&server_address, sizeof(server_address)) == -1)
+    {
+        perror("ERROR: bind");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static Status ListenForClients(int socket_fd)
+{
+    if (listen(socket_fd, LISTEN_BACKLOG) == -1)
+    {
+        perror("ERROR: listen");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+static Status AcceptClient(int welcome_socket,
+                           int *comm_socket,
+                           struct sockaddr_in6 *client_address,
+                           socklen_t *client_length)
+{
+    int accepted_socket = accept(welcome_socket, (struct sockaddr *)client_address, client_length);
+    if (accepted_socket == -1)
+    {
+        perror("ERROR: accept");
+        return STATUS_ERROR;
+    }
+
+    *comm_socket = accepted_socket;
+    return STATUS_OK;
+}
+
+static Status SendWelcomeMessage(int comm_socket)
+{
+    ssize_t sent_bytes = send(comm_socket, WELCOME_MSG, strlen(WELCOME_MSG), 0);
+    if (sent_bytes == -1)
+    {
+        perror("ERROR: send");
+        return STATUS_ERROR;
+    }
+
+    return STATUS_OK;
+}
+
+// Wrapper converts recv tri-state (>0, 0, -1) into explicit domain state.
+static RecvStatus ReceiveChunk(int comm_socket, char *buffer, size_t buffer_size, int *received_bytes)
+{
+    int result = recv(comm_socket, buffer, buffer_size, 0);
+    if (result > 0)
+    {
+        *received_bytes = result;
+        return RECV_DATA;
+    }
+
+    if (result == 0)
+    {
+        return RECV_PEER_CLOSED;
+    }
+
+    perror("ERROR: recv");
+    return RECV_ERROR;
+}
+
+static bool ShouldCloseConnection(const char *buffer, int received_bytes)
+{
+    if ((size_t)received_bytes < CLOSE_TOKEN_LEN)
+    {
+        return false;
+    }
+
+    return strncmp(buffer, CLOSE_TOKEN, CLOSE_TOKEN_LEN) == 0;
+}
+
+static void LogClientInfo(const struct sockaddr_in6 *client_address, const char *client_ip)
+{
+    printf("INFO: New connection:\n");
+    printf("INFO: Client address is %s\n", client_ip);
+    printf("INFO: Client port is %d\n", ntohs(client_address->sin6_port));
+}
+
+static Status HandleClient(int comm_socket, const struct sockaddr_in6 *client_address)
+{
+    char client_ip[INET6_ADDRSTRLEN] = {0};
+    char buffer[BUFSIZE + 1] = {0};
+
+    if (inet_ntop(AF_INET6, &client_address->sin6_addr, client_ip, sizeof(client_ip)) != NULL)
+    {
+        LogClientInfo(client_address, client_ip);
+    }
+
+    if (SendWelcomeMessage(comm_socket) != STATUS_OK)
+    {
+        close(comm_socket);
+        return STATUS_ERROR;
+    }
+
+    for (;;)
+    {
+        int received_bytes = 0;
+        RecvStatus recv_status = ReceiveChunk(comm_socket, buffer, BUFSIZE, &received_bytes);
+
+        if (recv_status == RECV_ERROR)
+        {
+            close(comm_socket);
+            return STATUS_ERROR;
+        }
+
+        if (recv_status == RECV_PEER_CLOSED)
+        {
+            printf("INFO: %s closed connection.\n", client_ip[0] != '\0' ? client_ip : "<unknown>");
+            close(comm_socket);
+            return STATUS_OK;
+        }
+
+        buffer[received_bytes] = '\0';
+        printf("%s", buffer);
+
+        if (ShouldCloseConnection(buffer, received_bytes))
+        {
+            printf("INFO: Closing connection to %s.\n", client_ip[0] != '\0' ? client_ip : "<unknown>");
+            close(comm_socket);
+            return STATUS_OK;
+        }
+    }
+}
+
+int main(int argc, const char *argv[])
+{
+    int port_number = 0;
+    if (GetConfigFromArguments(argc, argv, &port_number) != STATUS_OK)
+    {
+        return EXIT_FAILURE;
+    }
+
+    int welcome_socket = -1;
+    if (CreateTcpIpv6Socket(&welcome_socket) != STATUS_OK)
+    {
+        return EXIT_FAILURE;
+    }
+
+    if (BindIpv6Any(welcome_socket, port_number) != STATUS_OK)
+    {
+        close(welcome_socket);
+        return EXIT_FAILURE;
+    }
+
+    if (ListenForClients(welcome_socket) != STATUS_OK)
+    {
+        close(welcome_socket);
+        return EXIT_FAILURE;
+    }
+
+    for (;;)
+    {
+        struct sockaddr_in6 client_address;
+        socklen_t client_length = sizeof(client_address);
+        int comm_socket = -1;
+
+        if (AcceptClient(welcome_socket, &comm_socket, &client_address, &client_length) != STATUS_OK)
+        {
+            continue;
+        }
+
+        (void)HandleClient(comm_socket, &client_address);
+    }
 }
