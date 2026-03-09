@@ -28,7 +28,7 @@ Použití:
 
 ## DemoUdp
 Demonstrace základních principů klient/server komunikace pomocí protokolů UDP a IPv4. Implementuje obě strany komunikace. 
-Klient odešlě zprávu ukončenou `\0`. Tato zpráva může být odeslána vícero volání `sendto`. Server postupně přijímá zprávu a ukládá ji do bufferu. Pokud detekuje konec zprávy, odpoví celou zprávou a poté je komunikace ukončena. Server rozumně funguje pouze s jedním klientem.
+Klient odešle zprávu ukončenou `\0`. Tato zpráva může být odeslána vícero volání `sendto`. Server postupně přijímá zprávu a ukládá ji do bufferu. Pokud detekuje konec zprávy, odpoví celou zprávou a poté je komunikace ukončena. Server rozumně funguje pouze s jedním klientem.
 Použití:
 
 ```
@@ -72,9 +72,9 @@ Tento nástroj demonstruje základy SMTP komunikace.
 ./client -s kazi.fit.vutbr.cz
 ```
 
-## DemoNonBlock
+## DemoNonblock
 Demonstrace serveru, který používá neblokující režim soketů a aktivně čeká na požadavky klienta. Tato implementace ukazuje problém aktivního čekání - zbytečná zátěž CPU. Pro demonstraci server vypisuje znak `.` pokaždé, když 
-je vráceno `E_WOULDBLOCK` z volání operace neblokujícího soketu.
+je vráceno `EWOULDBLOCK` z volání operace neblokujícího soketu.
 Použití:
 
 ```
@@ -84,8 +84,8 @@ Použití:
 ``` 
 telnet localhost 11111
 ```
-INFO: Client connected: 127.0.0.1:32966
 
+## DemoSelect
 Ukazuje použití funkce `select` při využití neblokujících operací. Tento server vypisuje zprávy 
 od klienta a také umožňuje zasílání zpráv od serveru. Toto je možné v libovolný okamžik, právě kvůli použití  `select`  a neblokujících operací. 
 Použití:
