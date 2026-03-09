@@ -21,6 +21,9 @@
 
 #define WELCOME_MSG "Hi, type anything. Connection closes when message starts with 'bye.'.\n"
 #define BUFSIZE 1024
+#define LISTEN_BACKLOG 1
+#define CLOSE_TOKEN "bye."
+#define CLOSE_TOKEN_LEN (sizeof(CLOSE_TOKEN) - 1U)
 
 typedef enum
 {
@@ -85,7 +88,7 @@ static int CreateWelcomeSocket(int port_number)
         return -1;
     }
 
-    if (listen(welcome_socket, 1) < 0)
+    if (listen(welcome_socket, LISTEN_BACKLOG) < 0)
     {
         perror("ERROR: listen");
         close(welcome_socket);
@@ -124,12 +127,12 @@ static void LogClientInfo(const struct sockaddr_in6 *client_address, const char 
 static bool ShouldCloseConnection(const char *buffer, int received_bytes)
 {
     // Keep original semantics: close when first four chars are "bye.".
-    if (received_bytes < 4)
+    if ((size_t)received_bytes < CLOSE_TOKEN_LEN)
     {
         return false;
     }
 
-    return strncmp(buffer, "bye.", 4) == 0;
+    return strncmp(buffer, CLOSE_TOKEN, CLOSE_TOKEN_LEN) == 0;
 }
 
 static bool HandleSocketRead(int comm_socket, const char *client_ip)

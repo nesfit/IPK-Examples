@@ -35,6 +35,7 @@ typedef struct
 
 // Receive buffer size (<= 1) - does not really matter with TCP
 #define RECEIVE_BUFSIZE 4
+#define RECEIVE_TIMEOUT_SECONDS 2
 
 // Terminate connection character
 #define TERMINATE_CHAR '!'
@@ -240,7 +241,7 @@ int main(int argc, const char *argv[])
         return EXIT_FAILURE;
     }
 
-    if (SetReceiveTimeout(client_socket, 2) != STATUS_OK)
+    if (SetReceiveTimeout(client_socket, RECEIVE_TIMEOUT_SECONDS) != STATUS_OK)
     {
         close(client_socket);
         freeaddrinfo(server_info);

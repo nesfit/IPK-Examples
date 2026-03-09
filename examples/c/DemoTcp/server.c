@@ -39,6 +39,7 @@ typedef struct
 
 // Receive buffer size (>= 1)
 #define RECEIVE_BUFSIZE 8
+#define LISTEN_BACKLOG 1
 
 static volatile sig_atomic_t stop_requested = 0;
 
@@ -168,7 +169,7 @@ static int CreateWelcomeSocket(int port_number)
     }
 
     // 4) Switch socket to passive mode for incoming connections.
-    if (listen(welcome_socket, 1) == -1)
+    if (listen(welcome_socket, LISTEN_BACKLOG) == -1)
     {
         perror("Listen");
         close(welcome_socket);

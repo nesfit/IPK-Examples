@@ -35,6 +35,7 @@ typedef struct
 // MAX_MESSAGE_SIZE > 65,507 is unsendable on IPv4, sets errno to "Message too long" (limit of IPv4 header)
 // MAX_MESSAGE_SIZE > 65,535 is unsendable on IPv6, sets errno to "Message too long" (limit of UDP header)
 #define MAX_MESSAGE_SIZE 1024
+#define RECEIVE_TIMEOUT_SECONDS 2
 #define TERMINATE_CHAR '!'
 
 static Status ParsePort(const char *raw_port)
@@ -218,7 +219,7 @@ int main(int argc, const char *argv[])
         return EXIT_FAILURE;
     }
 
-    if (SetReceiveTimeout(client_socket, 2) != STATUS_OK)
+    if (SetReceiveTimeout(client_socket, RECEIVE_TIMEOUT_SECONDS) != STATUS_OK)
     {
         freeaddrinfo(server_info);
         close(client_socket);

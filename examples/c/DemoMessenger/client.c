@@ -25,6 +25,10 @@
 #define DATA "DATA"
 #define QUIT "QUIT"
 #define INPUT_BUFLEN 1024
+#define ADDRESS_BUFLEN 128
+#define SUBJECT_BUFLEN 128
+#define MESSAGE_BUFLEN 1024
+#define HOSTNAME_BUFLEN 1024
 
 typedef enum
 {
@@ -261,11 +265,11 @@ static Status ReadUserLine(const char *label, char *buffer, size_t max_size)
 
 static Status RunSmtpSession(SmtpConnection *connection)
 {
-    char from[128] = {0};
-    char recipient[128] = {0};
-    char subject[128] = {0};
-    char message[1024] = {0};
-    char hostname[1024] = {0};
+    char from[ADDRESS_BUFLEN] = {0};
+    char recipient[ADDRESS_BUFLEN] = {0};
+    char subject[SUBJECT_BUFLEN] = {0};
+    char message[MESSAGE_BUFLEN] = {0};
+    char hostname[HOSTNAME_BUFLEN] = {0};
 
     int smtp_reply_code = ReceiveSmtpReply(connection);
     if (!IsReplyExpected(smtp_reply_code, 2))

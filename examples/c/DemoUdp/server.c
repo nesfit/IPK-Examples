@@ -42,6 +42,7 @@ typedef struct
 // MAX_MESSAGE_SIZE > 65,507 is unsendable on IPv4, sets errno to "Message too long" (limit of IPv4 header)
 // MAX_MESSAGE_SIZE > 65,535 is unsendable on IPv6, sets errno to "Message too long" (limit of UDP header)
 #define MAX_MESSAGE_SIZE 1024
+#define RECEIVE_TIMEOUT_SECONDS 5
 
 static volatile sig_atomic_t stop_requested = 0;
 
@@ -207,7 +208,7 @@ static Status ReceiveMessage(int socket_fd,
             return STATUS_ERROR;
         }
 
-        if (!terminate_char_found && SetReceiveTimeout(socket_fd, 5) != STATUS_OK)
+        if (!terminate_char_found && SetReceiveTimeout(socket_fd, RECEIVE_TIMEOUT_SECONDS) != STATUS_OK)
         {
             return STATUS_ERROR;
         }
