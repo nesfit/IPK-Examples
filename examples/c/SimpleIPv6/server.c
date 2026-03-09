@@ -1,85 +1,146 @@
 /*
- * IPK.2015L
+ * IPK
  *
- * Demo TCP server accepting IPV6 communication.
- *
- * Ondrej Rysavy (rysavy@fit.vutbr.cz)
+ * Demo TCP server accepting IPv6 communication.
  *
  */
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#define WELCOME_MSG "Hi, type anything. To end type 'bye.' at a separate line.\n"
-int main (int argc, const char * argv[]) {
-	int rc;
-	int welcome_socket;
-	struct sockaddr_in6 sa;
-	struct sockaddr_in6 sa_client;
-	char str[INET6_ADDRSTRLEN];
-	socklen_t sa_client_len=sizeof(sa_client);
-	if ((welcome_socket = socket(PF_INET6, SOCK_STREAM, 0)) < 0)
-	{
-		perror("ERROR: socket");
-		exit(EXIT_FAILURE);
-	}
+#include <unistd.h>
 
-	memset(&sa,0,sizeof(sa));
-	sa.sin6_family = AF_INET6;
-	sa.sin6_addr = in6addr_any;
-	sa.sin6_port = htons(11111);	
-	if ((rc = bind(welcome_socket, (struct sockaddr*)&sa, sizeof(sa))) < 0)
-	{
-		perror("ERROR: bind");
-		exit(EXIT_FAILURE);		
-	}
-	if ((rc = listen(welcome_socket, 1)) < 0)
-	{
-		perror("ERROR: listen");
-		exit(EXIT_FAILURE);				
-	}
-	while(1)
-	{
-		int comm_socket = accept(welcome_socket, (struct sockaddr*)&sa_client, &sa_client_len);		
-		if (comm_socket > 0)
-		{
-			if(inet_ntop(AF_INET6, &sa_client.sin6_addr, str, sizeof(str))) {
-				printf("INFO: New connection:");
-				printf("INFO: Client address is %s\n", str);
-				printf("INFO: Client port is %d\n", ntohs(sa_client.sin6_port));
-			}
-			
-			send(comm_socket, WELCOME_MSG, strlen(WELCOME_MSG), 0);
-			
-			char buff[1024];
-			int res = 0;
-			for (;;)		
-			{	
-				res = recv(comm_socket, buff, 1024,0);
-				if (res > 0)
-				{
-					buff[res] = '\0';
-					printf("%s",buff);
-					buff[4] = '\0';
-					if (strcmp(buff, "bye.") == 0)					
-						break;
-				}
-				else // error or connection closed by the other party
-                {
-					break;
-                }
-			}
-		}
-		else
-		{
-			printf(".");
-		}
-		printf("INFO: Connection to %s closed.\n",str);
-		close(comm_socket);
-	}	
+#define WELCOME_MSG "Hi, type anything. To end type 'bye.' at a separate line.\n"
+#define SERVER_PORT 11111
+#define BUFSIZE 1024
+
+static int CreateWelcomeSocket(void)
+{
+    // IPv6 TCP listening socket.
+    int welcome_socket = socket(PF_INET6, SOCK_STREAM, 0);
+    if (welcome_socket < 0)
+    {
+        perror("ERROR: socket");
+        return -1;
+    }
+
+    int on = 1;
+    if (setsockopt(welcome_socket, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
+    {
+        perror("ERROR: setsockopt");
+        close(welcome_socket);
+        return -1;
+    }
+
+    struct sockaddr_in6 server_address;
+    memset(&server_address, 0, sizeof(server_address));
+    server_address.sin6_family = AF_INET6;
+    server_address.sin6_addr = in6addr_any;
+    server_address.sin6_port = htons(SERVER_PORT);
+
+    if (bind(welcome_socket, (struct sockaddr *)&server_address, sizeof(server_address)) < 0)
+    {
+        perror("ERROR: bind");
+        close(welcome_socket);
+        return -1;
+    }
+
+    if (listen(welcome_socket, 1) < 0)
+    {
+        perror("ERROR: listen");
+        close(welcome_socket);
+        return -1;
+    }
+
+    return welcome_socket;
+}
+
+static bool ShouldCloseConnection(const char *buffer, int received_bytes)
+{
+    // Keep original semantics: close when first four chars are "bye.".
+    if (received_bytes < 4)
+    {
+        return false;
+    }
+
+    return strncmp(buffer, "bye.", 4) == 0;
+}
+
+static void HandleClientSession(int comm_socket, const struct sockaddr_in6 *client_address)
+{
+    char client_ip[INET6_ADDRSTRLEN] = {0};
+    char buffer[BUFSIZE + 1] = {0};
+
+    if (inet_ntop(AF_INET6, &client_address->sin6_addr, client_ip, sizeof(client_ip)) != NULL)
+    {
+        printf("INFO: New connection:\n");
+        printf("INFO: Client address is %s\n", client_ip);
+        printf("INFO: Client port is %d\n", ntohs(client_address->sin6_port));
+    }
+    else
+    {
+        strcpy(client_ip, "<unknown>");
+    }
+
+    (void)send(comm_socket, WELCOME_MSG, strlen(WELCOME_MSG), 0);
+
+    for (;;)
+    {
+        // TCP stream may split logical messages across recv calls.
+        int received_bytes = recv(comm_socket, buffer, BUFSIZE, 0);
+        if (received_bytes > 0)
+        {
+            buffer[received_bytes] = '\0';
+            printf("%s", buffer);
+
+            if (ShouldCloseConnection(buffer, received_bytes))
+            {
+                break;
+            }
+        }
+        else
+        {
+            // Error or peer closed the connection.
+            if (received_bytes < 0)
+            {
+                perror("ERROR: recv");
+            }
+            break;
+        }
+    }
+
+    printf("INFO: Connection to %s closed.\n", client_ip);
+    close(comm_socket);
+}
+
+int main(void)
+{
+    int welcome_socket = CreateWelcomeSocket();
+    if (welcome_socket < 0)
+    {
+        return EXIT_FAILURE;
+    }
+
+    printf("INFO: Server listening on port %d\n", SERVER_PORT);
+
+    for (;;)
+    {
+        struct sockaddr_in6 client_address;
+        socklen_t client_length = sizeof(client_address);
+
+        int comm_socket = accept(welcome_socket, (struct sockaddr *)&client_address, &client_length);
+        if (comm_socket < 0)
+        {
+            perror("ERROR: accept");
+            continue;
+        }
+
+        HandleClientSession(comm_socket, &client_address);
+    }
 }
