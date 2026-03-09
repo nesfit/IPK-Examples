@@ -16,7 +16,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define WELCOME_MSG "Hi, type anything. To end type 'bye.' at a separate line.\n"
+#define WELCOME_MSG "Hi, type anything. Connection closes when message starts with 'bye.'.\n"
 #define SERVER_PORT 11111
 #define BUFSIZE 1024
 
